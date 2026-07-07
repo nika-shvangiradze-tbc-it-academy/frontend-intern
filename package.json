@@ -1,0 +1,12 @@
+{
+  "name": "pdf-sentence-navigator",
+  "version": "1.0.0",
+  "description": "Chrome extension for sentence-by-sentence navigation in PDF documents",
+  "private": true,
+  "scripts": {
+    "setup": "node scripts/setup.js"
+  },
+  "dependencies": {
+    "pdfjs-dist": "4.10.38"
+  }
+}

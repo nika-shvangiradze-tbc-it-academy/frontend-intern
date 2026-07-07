@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="ka">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PDF Sentence Navigator</title>
+    <link rel="stylesheet" href="viewer.css" />
+  </head>
+  <body tabindex="0">
+    <header id="toolbar">
+      <span id="doc-title">PDF Sentence Navigator</span>
+      <span id="sentence-info"></span>
+      <span id="hint">Tab — შემდეგი | Shift+Tab — წინა</span>
+    </header>
+    <main id="viewer-container">
+      <div id="loading">PDF იტვირთება...</div>
+      <div id="error" hidden></div>
+      <div id="pages"></div>
+    </main>
+    <script type="module" src="viewer.js"></script>
+  </body>
+</html>
