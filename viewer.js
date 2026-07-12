@@ -6,6 +6,8 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = chrome.runtime.getURL(
 
 const SCALE = 1.5;
 const SENTENCE_JOINER = " ";
+/** Marks a layout break that must start a new navigable unit. */
+const HARD_BREAK = "\n";
 
 const pagesEl = document.getElementById("pages");
 const loadingEl = document.getElementById("loading");
@@ -17,7 +19,7 @@ const docTitleEl = document.getElementById("doc-title");
 let sentences = [];
 let currentSentenceIndex = 0;
 
-/** @type {Map<number, { viewport: import("./lib/pdf.min.mjs").PageViewport, layer: HTMLElement }>} */
+/** @type {Map<number, { viewport: import("./lib/pdf.min.mjs").PageViewport, layer: HTMLElement, items: TextItemData[] }>} */
 const pageLayers = new Map();
 
 /**
@@ -46,7 +48,11 @@ function getPdfUrl() {
   return url;
 }
 
-function splitIntoSentences(text) {
+/**
+ * @param {string} text
+ * @param {number} baseOffset
+ */
+function segmentTextBlock(text, baseOffset) {
   if (!text.trim()) {
     return [];
   }
@@ -62,7 +68,7 @@ function splitIntoSentences(text) {
       }
 
       const leading = segment.segment.length - segment.segment.trimStart().length;
-      const start = segment.index + leading;
+      const start = baseOffset + segment.index + leading;
       const end = start + trimmed.length;
 
       result.push({
@@ -89,7 +95,7 @@ function splitIntoSentences(text) {
     }
 
     const leading = raw.length - raw.trimStart().length;
-    const start = match.index + leading;
+    const start = baseOffset + match.index + leading;
     const end = start + trimmed.length;
 
     fallback.push({
@@ -100,6 +106,117 @@ function splitIntoSentences(text) {
   }
 
   return fallback;
+}
+
+/**
+ * Split on layout hard-breaks first, then into sentences inside each block.
+ * This keeps headers/contact lines separate when they lack `.!?`.
+ * @param {string} text
+ */
+function splitIntoSentences(text) {
+  if (!text.trim()) {
+    return [];
+  }
+
+  const result = [];
+  let offset = 0;
+  const blocks = text.split(HARD_BREAK);
+
+  for (let i = 0; i < blocks.length; i += 1) {
+    const block = blocks[i];
+    result.push(...segmentTextBlock(block, offset));
+    offset += block.length + (i < blocks.length - 1 ? HARD_BREAK.length : 0);
+  }
+
+  return result;
+}
+
+/** Line endings that usually mean the sentence continues on the next line. */
+const CONTINUATION_TAIL =
+  /(?:^|[\s,;:])(by|the|a|an|of|to|for|with|and|or|in|on|at|from|as|into|through|via|vs\.?|mr\.?|mrs\.?|dr\.?|ms\.?|prof\.?)$/i;
+
+/**
+ * Soft-wrap when the next line continues the same sentence (including wraps
+ * like "...issues by" → "40%...documentation.").
+ * Otherwise start a new navigable unit (name, title, phone, next bullet, etc.).
+ * @param {TextItemData} prev
+ * @param {TextItemData} next
+ * @param {string} prevLineText
+ * @param {boolean} pageChanged
+ */
+function shouldSoftWrap(prev, next, prevLineText, pageChanged) {
+  if (pageChanged) {
+    return false;
+  }
+
+  const gap = Math.abs(prev.y - next.y);
+  const lineSize = Math.max(prev.height, next.height);
+  const trimmedPrev = prevLineText.trim();
+  const nextText = next.str.trim();
+
+  if (!trimmedPrev || !nextText) {
+    return false;
+  }
+
+  // Large horizontal jump ≈ moved into another column.
+  if (next.x > prev.x + prev.width + lineSize * 4) {
+    return false;
+  }
+
+  // Distinct block spacing (section gap), not normal line wrap.
+  if (gap > lineSize * 1.85) {
+    return false;
+  }
+
+  // Finished sentence — do not pull the next line in.
+  if (/[.!?…]"?$/.test(trimmedPrev)) {
+    return false;
+  }
+
+  // Next visual bullet / list marker → new unit.
+  if (/^[•●○■▪▫∙‣*]/.test(nextText)) {
+    return false;
+  }
+
+  if (/[-–—]$/.test(trimmedPrev) || /[,:;]$/.test(trimmedPrev)) {
+    return true;
+  }
+
+  // "...issues by" / "...through" etc. wrapping mid-phrase.
+  if (CONTINUATION_TAIL.test(trimmedPrev)) {
+    return true;
+  }
+
+  // Wrapped prose continuing with lowercase.
+  if (/^[a-zა-ჰ]/.test(nextText)) {
+    return true;
+  }
+
+  // Long line wrapping onto "40%..." / "API..." — keep through the period.
+  if (trimmedPrev.length >= 28 && gap <= lineSize * 1.7) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * @param {TextItemData} prev
+ * @param {TextItemData} next
+ */
+function isSameLine(prev, next) {
+  const threshold = Math.min(prev.height, next.height) * 0.5;
+  if (Math.abs(prev.y - next.y) > threshold) {
+    return false;
+  }
+
+  // Same baseline but far to the right ≈ other column, not the same text run.
+  const lineSize = Math.max(prev.height, next.height);
+  if (next.x > prev.x + prev.width + lineSize * 4) {
+    return false;
+  }
+
+  return true;
 }
 
 /**
@@ -132,24 +249,46 @@ async function extractPageItems(page) {
 }
 
 /**
- * @param {import("./lib/pdf.min.mjs").PDFDocumentProxy} pdf
+ * Build global text with hard breaks between unrelated layout lines,
+ * so Tab navigates one sentence/line at a time.
+ * @param {Map<number, TextItemData[]>} pageItems
  */
-async function buildSentenceIndex(pdf) {
+function buildSentenceIndexFromItems(pageItems) {
   let globalText = "";
   /** @type {TokenRef[]} */
   const tokens = [];
+  /** @type {TextItemData | null} */
+  let prevItem = null;
+  let prevPage = 0;
+  let currentLineText = "";
 
-  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
-    const page = await pdf.getPage(pageNum);
-    const items = await extractPageItems(page);
+  const pageNums = [...pageItems.keys()].sort((a, b) => a - b);
+
+  for (const pageNum of pageNums) {
+    const items = pageItems.get(pageNum) || [];
 
     for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
-      if (globalText.length > 0) {
-        globalText += SENTENCE_JOINER;
+      const item = items[itemIndex];
+
+      if (globalText.length > 0 && prevItem) {
+        const pageChanged = pageNum !== prevPage;
+
+        if (!pageChanged && isSameLine(prevItem, item)) {
+          globalText += SENTENCE_JOINER;
+          currentLineText += SENTENCE_JOINER + item.str;
+        } else if (shouldSoftWrap(prevItem, item, currentLineText, pageChanged)) {
+          globalText += SENTENCE_JOINER;
+          currentLineText = item.str;
+        } else {
+          globalText += HARD_BREAK;
+          currentLineText = item.str;
+        }
+      } else {
+        currentLineText = item.str;
       }
 
       const start = globalText.length;
-      globalText += items[itemIndex].str;
+      globalText += item.str;
       const end = globalText.length;
 
       tokens.push({
@@ -158,6 +297,9 @@ async function buildSentenceIndex(pdf) {
         start,
         end,
       });
+
+      prevItem = item;
+      prevPage = pageNum;
     }
   }
 
@@ -224,25 +366,52 @@ function clearHighlights() {
   }
 }
 
-function createHighlightBox(viewport, item) {
-  const [vx, vy, vw, vh] = viewport.convertToViewportRectangle([
-    item.x,
-    item.y,
-    item.x + item.width,
-    item.y - item.height,
+/**
+ * Highlights only the overlapping portion of a PDF text item within the sentence.
+ * @param {import("./lib/pdf.min.mjs").PageViewport} viewport
+ * @param {TextItemData} item
+ * @param {TokenRef} token
+ * @param {{ start: number, end: number }} sentence
+ */
+function createHighlightBox(viewport, item, token, sentence) {
+  const tokenLength = Math.max(token.end - token.start, 1);
+  const overlapStart = Math.max(token.start, sentence.start);
+  const overlapEnd = Math.min(token.end, sentence.end);
+  const startRatio = (overlapStart - token.start) / tokenLength;
+  const endRatio = (overlapEnd - token.start) / tokenLength;
+
+  if (endRatio <= startRatio) {
+    return null;
+  }
+
+  // PDF y grows upward; glyphs sit mostly above the baseline.
+  const x1 = item.x + item.width * startRatio;
+  const x2 = item.x + item.width * endRatio;
+  const yBottom = item.y - item.height * 0.2;
+  const yTop = item.y + item.height * 0.85;
+
+  const [vx1, vy1, vx2, vy2] = viewport.convertToViewportRectangle([
+    x1,
+    yBottom,
+    x2,
+    yTop,
   ]);
 
-  const left = Math.min(vx, vx + vw);
-  const top = Math.min(vy, vy + vh);
-  const width = Math.abs(vw);
-  const height = Math.abs(vh);
+  const left = Math.min(vx1, vx2);
+  const top = Math.min(vy1, vy2);
+  const width = Math.abs(vx2 - vx1);
+  const height = Math.abs(vy2 - vy1);
+
+  if (width < 1 || height < 1) {
+    return null;
+  }
 
   const box = document.createElement("div");
   box.className = "sentence-highlight";
   box.style.left = `${left}px`;
   box.style.top = `${top}px`;
-  box.style.width = `${Math.max(width, 4)}px`;
-  box.style.height = `${Math.max(height, 4)}px`;
+  box.style.width = `${width}px`;
+  box.style.height = `${height}px`;
   return box;
 }
 
@@ -257,7 +426,8 @@ function highlightSentence(index) {
 
   clearHighlights();
 
-  const pagesToScroll = new Set();
+  /** @type {HTMLElement | null} */
+  let firstBox = null;
 
   for (const token of sentence.tokens) {
     const pageData = pageLayers.get(token.page);
@@ -266,18 +436,24 @@ function highlightSentence(index) {
     }
 
     const item = pageData.items[token.itemIndex];
-    if (!item) {
+    if (!item || !item.str.trim()) {
       continue;
     }
 
-    pageData.layer.append(createHighlightBox(pageData.viewport, item));
-    pagesToScroll.add(token.page);
+    const box = createHighlightBox(pageData.viewport, item, token, sentence);
+    if (!box) {
+      continue;
+    }
+
+    pageData.layer.append(box);
+    if (!firstBox) {
+      firstBox = box;
+    }
   }
 
-  const firstPage = Math.min(...pagesToScroll);
-  const pageEl = pagesEl.querySelector(`[data-page="${firstPage}"]`);
-  if (pageEl) {
-    pageEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  // Scroll only if needed, and only by the smallest amount that keeps the sentence visible.
+  if (firstBox) {
+    firstBox.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
   }
 
   sentenceInfoEl.textContent = `წინადადება ${currentSentenceIndex + 1} / ${sentences.length}`;
@@ -346,7 +522,7 @@ async function init() {
       await renderPage(page, pageNum, items);
     }
 
-    await buildSentenceIndex(pdf);
+    buildSentenceIndexFromItems(pageItems);
 
     if (sentences.length === 0) {
       showError(
