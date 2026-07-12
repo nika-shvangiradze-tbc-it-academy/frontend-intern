@@ -17,8 +17,8 @@ Chrome-ის ჩაშენებულ PDF viewer-ში extension-ის con
 
 1. ჩამოტვირთეთ ან კლონი გაუკეთეთ რეპოზიტორი:
    ```bash
-   git clone https://github.com/YOUR_USERNAME/pdf-sentence-navigator.git
-   cd pdf-sentence-navigator
+   git clone https://github.com/nika-shvangiradze-tbc-it-academy/frontend-intern.git
+  
    ```
 
 2. (სურვილისამებრ) განაახლეთ PDF.js ბიბლიოთეკა:
